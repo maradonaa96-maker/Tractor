@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AgroTrack Direct</title>
+    <link rel="stylesheet" href="https://unpkg.com">
+    <style>
+        body { font-family: Arial, sans-serif; background: #f4f6f7; padding: 10px; margin: 0; color: #333; }
+        .header { background: #2E7D32; color: white; padding: 15px; border-radius: 12px; text-align: center; }
+        .card { background: white; padding: 16px; border-radius: 12px; margin: 12px 0; box-shadow: 0 2px 4px rgba(0,0,0,0.05); }
+        #mapa { height: 300px; border-radius: 8px; border: 1px solid #ccc; }
+        .btn { width: 100%; padding: 15px; margin: 8px 0; border: none; border-radius: 8px; font-size: 16px; font-weight: bold; cursor: pointer; }
+        .btn-start { background: #1E88E5; color: white; }
+        .btn-stop { background: #E53935; color: white; }
+        input, select { width: 100%; padding: 12px; border-radius: 8px; border: 1px solid #ccc; margin-bottom: 12px; box-sizing: border-box; }
+        .status-panel { background: #eee; padding: 10px; border-radius: 8px; margin-top: 5px; font-size: 14px; text-align: center; }
+    </style>
+</head>
+<body>
+
+<div class="header">
+    <h1 id="titulo" style="margin:0; font-size:22px;">🚜 AGROTRACK</h1>
+</div>
+
+<div class="card" id="panelConfig">
+    <h3>Configurar Labor</h3>
+    <select id="labor">
+        <option value="7">Siembra Gruesa - 7.00m</option>
+        <option value="6.5">Disco - 6.50m</option>
+        <option value="6.75">Rolo - 6.75m</option>
+    </select>
+    <input type="text" id="lote" placeholder="Nombre del Lote">
+    <button class="btn btn-start" onclick="empezar()">EMPEZAR TRABAJO (TRACTOR)</button>
+</div>
+
+<div class="card">
+    <h3 id="lblMapa">Monitoreo GPS</h3>
+    <div id="mapa"></div>
+    <div class="status-panel" id="estado">Estado: Esperando conexión...</div>
+    <div class="status-panel" id="datos" style="margin-top:5px;">Ha: 0.00 | Km: 0.00</div>
+</div>
+
+<button class="btn btn-stop hidden" id="btnParar" onclick="parar()">PARAR TRABAJO</button>
+
+<script src="https://unpkg.com"></script>
+<script src="https://cloudflare.com"></script>
+<script>
+    let mapa, marcador, linea, trabajando = false, watch, puntos = [], ha = 0, km = 0, ancho = 7;
+    let peer, conn, esTractor = true, idSesion = "agrotrack_campo_123";
+
+    function iniciar() {
+        mapa = L.map('mapa').setView([-38.029, -57.542], 15);
+        L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png').addTo(mapa);
+        marcador = L.marker([-38.029, -57.542]).addTo(mapa);
+        linea = L.polyline([], {color: '#2E7D32', weight: 5}).addTo(mapa);
+
+        // Detectar si abriste como Dueño o Tractorista mediante URL
+        const params = new URLSearchParams(window.location.search);
+        if (params.get("rol") === "dueno") {
+            esTractor = false;
+            document.getElementById("panelConfig").classList.add("hidden");
+            document.getElementById("titulo").innerText = "🚜 AGROTRACK (MODO VIVO DUEÑO)";
+            conectarP2P(false);
+        } else {
+            conectarP2P(true);
+        }
+    }
+
+    function conectarP2P(tractor) {
+        peer = new Peer(tractor ? idSesion + "_tractor" : null);
+        peer.on('open', () => {
+            if (!tractor) {
+                conn = peer.connect(idSesion + "_tractor");
+                configurarConexion();
+            }
+        });
+        if (tractor) {
+            peer.on('connection', c => {
+                conn = c;
+                configurarConexion();
+                document.getElementById("estado").innerText = "¡Dueño conectado en vivo!";
+            });
+        }
+    }
+
+    function configurarConexion() {
+        conn.on('data', d => {
+            let pt = L.latLng(d.lat, d.lng);
+            marcador.setLatLng(pt);
+            mapa.panTo(pt);
+            linea.addLatLng(pt);
+            document.getElementById("datos").innerHTML = `<b>Ha:</b> ${d.ha} | <b>Km:</b> ${d.km}`;
+            document.getElementById("estado").innerText = `Estado: TRABAJANDO (${d.lote})`;
+        });
+    }
+
+    function empezar() {
+        let lote = document.getElementById("lote").value.trim();
+        if (!lote) { alert("Poné nombre al lote"); return; }
+        ancho = parseFloat(document.getElementById("labor").value);
+        trabajando = true; ha = 0; km = 0; puntos = [];
+
+        document.getElementById("panelConfig").classList.add("hidden");
+        document.getElementById("btnParar").classList.remove("hidden");
+        document.getElementById("estado").innerText = "Estado: 🚜 TRABAJANDO";
+
+        // Generar enlace rápido para mandarle al dueño por WhatsApp
+        let linkDueno = window.location.href.split('?')[0] + "?rol=dueno";
+        console.log("Link para el dueño:", linkDueno);
+
+        watch = navigator.geolocation.watchPosition(p => {
+            let lat = p.coords.latitude, lng = p.coords.longitude, pt = L.latLng(lat, lng);
+            marcador.setLatLng(pt); mapa.panTo(pt); linea.addLatLng(pt);
+
+            if (puntos.length > 0) {
+                let d = puntos[puntos.length - 1].distanceTo(pt);
+                if (d > 2 && d < 50) {
+                    km += d / 1000; ha += (d * ancho) / 10000;
+                    document.getElementById("datos").innerHTML = `<b>Ha:</b> ${ha.toFixed(2)} | <b>Km:</b> ${km.toFixed(2)}`;
+                    if (conn && conn.open) {
+                        conn.send({ lat, lng, ha: ha.toFixed(2), km: km.toFixed(2), lote });
+                    }
+                }
+            }
+            puntos.push(pt);
+        }, null, { enableHighAccuracy: true });
+    }
+
+    function parar() {
+        trabajando = false;
+        navigator.geolocation.clearWatch(watch);
+        document.getElementById("btnParar").classList.add("hidden");
+        document.getElementById("estado").innerText = "Estado: 🛑 PARADO";
+    }
+
+    window.onload = iniciar;
+</script>
+</body>
+</html>
